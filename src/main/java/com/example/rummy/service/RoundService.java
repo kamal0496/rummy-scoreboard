@@ -1,0 +1,188 @@
+package com.example.rummy.service;
+
+import com.example.rummy.dto.request.RoundScoreRequest;
+import com.example.rummy.dto.request.SubmitRoundRequest;
+import com.example.rummy.dto.response.*;
+import com.example.rummy.entity.*;
+import com.example.rummy.exception.BusinessRuleException;
+import com.example.rummy.exception.ResourceNotFoundException;
+import com.example.rummy.projection.PlayerStandingView;
+import com.example.rummy.projection.PlayerTotalView;
+import com.example.rummy.repository.GamePlayerRepository;
+import com.example.rummy.repository.ScoreRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+@Service
+@RequiredArgsConstructor
+@Transactional
+public class RoundService {
+
+    private final GameService gameService;
+    private final GamePlayerRepository playerRepository;
+    private final ScoreRepository scoreRepository;
+
+    // ---------- submit a round ----------
+
+    public ScoreboardResponse submitRound(Integer gameId, SubmitRoundRequest request) {
+        Game game = gameService.getGameOrThrow(gameId);
+        if (game.getStatus() != GameStatus.STARTED && game.getStatus() != GameStatus.IN_PROGRESS) {
+            throw new BusinessRuleException("Cannot add a round to a " + game.getStatus() + " game");
+        }
+
+        List<GamePlayer> active = playerRepository.findByGameIdOrderByIdAsc(gameId).stream()
+                .filter(p -> !p.getIsOut())
+                .toList();
+        if (active.size() < 2) {
+            throw new BusinessRuleException("At least 2 active players are required to play a round");
+        }
+
+        validateRound(active, request.scores());
+
+        int round = scoreRepository.findLatestRound(gameId) + 1;
+        Map<Integer, GamePlayer> playersById = active.stream()
+                .collect(Collectors.toMap(GamePlayer::getId, Function.identity()));
+
+        List<Score> rows = request.scores().stream().map(rs -> {
+            Score s = new Score();
+            s.setGame(game);
+            s.setPlayer(playersById.get(rs.playerId()));
+            s.setRound(round);
+            s.setScore(rs.score());
+            s.setRoundStatus(rs.roundStatus());
+            return s;
+        }).toList();
+        scoreRepository.saveAll(rows);
+
+        if (game.getStatus() == GameStatus.STARTED) {
+            game.setStatus(GameStatus.IN_PROGRESS);
+        }
+        if (game.getMaxPoints() != null) {
+            applyElimination(game, active);
+        }
+        return buildScoreboard(game);
+    }
+
+    // ---------- rejoin (Pool Rummy) ----------
+
+    public ScoreboardResponse rejoinPlayer(Integer gameId, Integer playerId) {
+        Game game = gameService.getGameOrThrow(gameId);
+        if (game.getMaxPoints() == null) {
+            throw new BusinessRuleException("Rejoin is only available in pool games (maxPoints is set)");
+        }
+        if (game.getStatus() != GameStatus.IN_PROGRESS) {
+            throw new BusinessRuleException("Rejoin is only possible while the game is in progress");
+        }
+        GamePlayer player = playerRepository.findByIdAndGameId(playerId, gameId)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Player " + playerId + " not found in game " + gameId));
+        if (!player.getIsOut()) {
+            throw new BusinessRuleException("Player is not eliminated");
+        }
+
+        long highestActive = playerRepository.findStandingsByGameId(gameId).stream()
+                .filter(s -> !s.getIsOut())
+                .mapToLong(PlayerStandingView::getTotalScore)
+                .max()
+                .orElseThrow(() -> new BusinessRuleException("No active players in this game"));
+        long rejoinScore = highestActive + 1;
+        if (rejoinScore >= game.getMaxPoints()) {
+            throw new BusinessRuleException("Rejoin not possible: the rejoin score (" + rejoinScore
+                    + ") would reach the elimination limit (" + game.getMaxPoints() + ")");
+        }
+
+        // Collapse the player's history into one carry-over row holding the rejoin score
+        List<Score> rows = scoreRepository.findByGameIdAndPlayerIdOrderByRoundAsc(gameId, playerId);
+        if (rows.isEmpty()) {
+            throw new IllegalStateException("Eliminated player has no scores: " + playerId);
+        }
+        Score carryOver = rows.get(rows.size() - 1);
+        carryOver.setScore((int) rejoinScore);
+        carryOver.setRoundStatus(RoundStatus.PLAYED);
+        scoreRepository.deleteAll(rows.subList(0, rows.size() - 1));
+
+        player.setIsOut(false);
+        player.setRejoinCount(player.getRejoinCount() + 1);
+        return buildScoreboard(game);
+    }
+
+    // ---------- read ----------
+
+    @Transactional(readOnly = true)
+    public ScoreboardResponse getScoreboard(Integer gameId) {
+        return buildScoreboard(gameService.getGameOrThrow(gameId));
+    }
+
+    // ---------- helpers ----------
+
+    private void validateRound(List<GamePlayer> active, List<RoundScoreRequest> scores) {
+        Set<Integer> expected = active.stream().map(GamePlayer::getId).collect(Collectors.toSet());
+        Set<Integer> received = scores.stream().map(RoundScoreRequest::playerId).collect(Collectors.toSet());
+
+        if (received.size() != scores.size()) {
+            throw new BusinessRuleException("A player appears more than once in the round scores");
+        }
+        if (!received.equals(expected)) {
+            throw new BusinessRuleException(
+                    "Scores must be submitted for every active player, and only for them. Expected player ids: "
+                            + expected);
+        }
+
+        List<RoundScoreRequest> winners = scores.stream()
+                .filter(s -> s.roundStatus() == RoundStatus.WINNER)
+                .toList();
+        if (winners.size() != 1) {
+            throw new BusinessRuleException("Exactly one player must be the WINNER of a round");
+        }
+        if (winners.get(0).score() != 0) {
+            throw new BusinessRuleException("The WINNER's score must be 0");
+        }
+    }
+
+    private void applyElimination(Game game, List<GamePlayer> active) {
+        Map<Integer, Long> totals = scoreRepository.findTotalsByGameId(game.getId()).stream()
+                .collect(Collectors.toMap(PlayerTotalView::getPlayerId, PlayerTotalView::getTotalScore));
+
+        for (GamePlayer p : active) {
+            if (totals.getOrDefault(p.getId(), 0L) >= game.getMaxPoints()) {
+                p.setIsOut(true);
+            }
+        }
+
+        List<GamePlayer> remaining = active.stream().filter(p -> !p.getIsOut()).toList();
+        if (remaining.size() == 1) {
+            gameService.finishGame(game, remaining.get(0));
+        }
+    }
+
+    private ScoreboardResponse buildScoreboard(Game game) {
+        Integer gameId = game.getId();
+
+        List<PlayerStandingResponse> standings = playerRepository.findStandingsByGameId(gameId).stream()
+                .map(PlayerStandingResponse::from)
+                .toList();
+
+        Map<Integer, List<ScoreResponse>> byRound = scoreRepository
+                .findByGameIdOrderByRoundAscPlayerIdAsc(gameId).stream()
+                .map(ScoreResponse::from)
+                .collect(Collectors.groupingBy(ScoreResponse::round, TreeMap::new, Collectors.toList()));
+
+        List<RoundResponse> rounds = byRound.entrySet().stream()
+                .map(e -> new RoundResponse(e.getKey(), e.getValue()))
+                .toList();
+
+        return new ScoreboardResponse(
+                gameId, game.getName(), game.getMaxPoints(), game.getStatus(),
+                game.getWinner() == null ? null : game.getWinner().getId(),
+                scoreRepository.findLatestRound(gameId),
+                standings, rounds);
+    }
+}
