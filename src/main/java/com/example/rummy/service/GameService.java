@@ -57,6 +57,12 @@ public class GameService {
         return GameResponse.from(game);
     }
 
+    /** Loads the game and locks its row until this transaction ends. Use for every method that changes a game. */
+    public Game getGameForUpdate(Integer gameId) {
+        return gameRepository.findByIdForUpdate(gameId)
+                .orElseThrow(() -> new ResourceNotFoundException("Game not found: " + gameId));
+    }
+
     @Transactional(readOnly = true)
     public List<GameSummaryResponse> listGames() {
         return gameRepository.findAllByOrderByCreatedAtDesc().stream()
@@ -67,7 +73,7 @@ public class GameService {
     // ---------- players ----------
 
     public PlayerResponse addPlayer(Integer gameId, AddPlayerRequest request) {
-        Game game = getGameOrThrow(gameId);
+        Game game = getGameForUpdate(gameId);
         if (game.getStatus() != GameStatus.STARTED) {
             throw new BusinessRuleException("Players can only be added before the first round");
         }
@@ -84,7 +90,7 @@ public class GameService {
 
     /** winnerPlayerId is optional: when null, the lowest total among active players wins. */
     public GameResponse completeGame(Integer gameId, Integer winnerPlayerId) {
-        Game game = getGameOrThrow(gameId);
+        Game game = getGameForUpdate(gameId);
         if (game.getStatus() != GameStatus.IN_PROGRESS) {
             throw new BusinessRuleException(
                     "Only an in-progress game can be completed (current status: " + game.getStatus() + ")");
@@ -94,7 +100,7 @@ public class GameService {
     }
 
     public GameResponse cancelGame(Integer gameId) {
-        Game game = getGameOrThrow(gameId);
+        Game game = getGameForUpdate(gameId);
         if (game.getStatus() == GameStatus.COMPLETED || game.getStatus() == GameStatus.CANCELLED) {
             throw new BusinessRuleException("Game is already " + game.getStatus());
         }

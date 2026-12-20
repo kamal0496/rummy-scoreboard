@@ -14,6 +14,9 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,14 +29,24 @@ import java.util.stream.Collectors;
 @Transactional
 public class RoundService {
 
+    private static final Duration DUPLICATE_WINDOW = Duration.ofSeconds(10);
+
     private final GameService gameService;
     private final GamePlayerRepository playerRepository;
     private final ScoreRepository scoreRepository;
 
+    private record ScoreEntry(Integer playerId, Integer score, RoundStatus status) {}
+
     // ---------- submit a round ----------
 
     public ScoreboardResponse submitRound(Integer gameId, SubmitRoundRequest request) {
-        Game game = gameService.getGameOrThrow(gameId);
+        Game game = gameService.getGameForUpdate(gameId);   // lock first, read everything else after
+
+        int latestRound = scoreRepository.findLatestRound(gameId);
+        if (isDuplicateOfLatestRound(gameId, latestRound, request.scores())) {
+            return buildScoreboard(game);   // a retry of the same request: nothing to insert
+        }
+
         if (game.getStatus() != GameStatus.STARTED && game.getStatus() != GameStatus.IN_PROGRESS) {
             throw new BusinessRuleException("Cannot add a round to a " + game.getStatus() + " game");
         }
@@ -47,7 +60,7 @@ public class RoundService {
 
         validateRound(active, request.scores());
 
-        int round = scoreRepository.findLatestRound(gameId) + 1;
+        int round = latestRound + 1;
         Map<Integer, GamePlayer> playersById = active.stream()
                 .collect(Collectors.toMap(GamePlayer::getId, Function.identity()));
 
@@ -74,7 +87,7 @@ public class RoundService {
     // ---------- rejoin (Pool Rummy) ----------
 
     public ScoreboardResponse rejoinPlayer(Integer gameId, Integer playerId) {
-        Game game = gameService.getGameOrThrow(gameId);
+        Game game = gameService.getGameForUpdate(gameId);   // lock first
         if (game.getMaxPoints() == null) {
             throw new BusinessRuleException("Rejoin is only available in pool games (maxPoints is set)");
         }
@@ -122,6 +135,32 @@ public class RoundService {
     }
 
     // ---------- helpers ----------
+
+    /** True if the submitted scores exactly match the latest round, which was saved moments ago. */
+    private boolean isDuplicateOfLatestRound(Integer gameId, int latestRound,
+                                             List<RoundScoreRequest> submitted) {
+        if (latestRound == 0) {
+            return false;
+        }
+        List<Score> latest = scoreRepository.findByGameIdAndRound(gameId, latestRound);
+
+        OffsetDateTime savedAt = latest.stream()
+                .map(Score::getCreatedAt)
+                .max(Comparator.naturalOrder())
+                .orElse(null);
+        if (savedAt == null || savedAt.isBefore(OffsetDateTime.now().minus(DUPLICATE_WINDOW))) {
+            return false;
+        }
+
+        Set<ScoreEntry> existing = latest.stream()
+                .map(s -> new ScoreEntry(s.getPlayer().getId(), s.getScore(), s.getRoundStatus()))
+                .collect(Collectors.toSet());
+        Set<ScoreEntry> incoming = submitted.stream()
+                .map(s -> new ScoreEntry(s.playerId(), s.score(), s.roundStatus()))
+                .collect(Collectors.toSet());
+
+        return existing.equals(incoming);
+    }
 
     private void validateRound(List<GamePlayer> active, List<RoundScoreRequest> scores) {
         Set<Integer> expected = active.stream().map(GamePlayer::getId).collect(Collectors.toSet());
