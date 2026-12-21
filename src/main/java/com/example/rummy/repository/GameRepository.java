@@ -15,6 +15,7 @@ import org.springframework.data.repository.query.Param;
 
 public interface GameRepository extends JpaRepository<Game, Integer> {
 
+    @EntityGraph(attributePaths = "winner")
     List<Game> findAllByOrderByCreatedAtDesc();
 
     List<Game> findByStatusInOrderByCreatedAtDesc(Collection<GameStatus> statuses);
