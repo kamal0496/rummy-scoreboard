@@ -1,0 +1,98 @@
+# =====================================================================
+# Backend CI (Continuous Integration)
+#
+# What this does, in plain words:
+#   Every time you push code, GitHub starts a brand-new, empty Linux
+#   computer, installs Java and PostgreSQL on it, builds your Spring Boot
+#   app and runs its tests. If anything breaks you get a red X on your
+#   commit; if all is well, a green check.
+#
+# Lines starting with # are comments: they do nothing, they only explain.
+# =====================================================================
+name: Backend CI
+
+# ---------------------------------------------------------------------
+# WHEN should this run?
+# ---------------------------------------------------------------------
+on:
+  push:
+    branches: [main]            # whenever code is pushed to the main branch
+  pull_request:
+    branches: [main]            # and whenever a pull request targets main
+
+# ---------------------------------------------------------------------
+# SAFETY: this job may only READ the repository, nothing more.
+# (Good habit: give robots the smallest permissions they need.)
+# ---------------------------------------------------------------------
+permissions:
+  contents: read
+
+# ---------------------------------------------------------------------
+# JOBS: a job is a list of steps that runs on one fresh machine.
+# ---------------------------------------------------------------------
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest      # the fresh machine: a clean Linux computer
+    timeout-minutes: 10         # stop the job if it hangs, so it never runs forever
+
+    # -----------------------------------------------------------------
+    # Your app needs PostgreSQL. This starts a temporary database next
+    # to the job. The values match your application.yaml (database
+    # "workspace", user "postgres", password "root"), so the app can
+    # connect without any change. The database disappears when the job ends.
+    # -----------------------------------------------------------------
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: workspace
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: root
+        ports:
+          - 5432:5432
+        # Wait until the database is really ready before the steps start
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # -----------------------------------------------------------------
+    # Settings that override application.yaml while this job runs.
+    # Spring Boot reads SPRING_JPA_SHOW_SQL as the setting spring.jpa.show-sql.
+    # We turn SQL printing off so the logs stay short and readable.
+    # -----------------------------------------------------------------
+    env:
+      SPRING_JPA_SHOW_SQL: 'false'
+
+    steps:
+      # Step 1: download your code onto the fresh machine
+      - name: Download the code
+        uses: actions/checkout@v4
+
+      # Step 2: install Java.
+      # "cache: maven" remembers downloaded libraries, so the next run is faster.
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'    # must match <java.version> in your pom.xml
+          cache: maven
+
+      # Step 3: create your tables (games, game_players, scores) in the
+      # temporary database. Your app checks them at startup (ddl-auto: validate).
+      # ON_ERROR_STOP=1 makes this step FAIL if the SQL has an error;
+      # without it psql would quietly carry on with a half-built database.
+      - name: Create the database tables
+        run: psql -v ON_ERROR_STOP=1 "postgresql://postgres:root@localhost:5432/workspace" -f db/schema.sql
+
+      # Step 4: compile the code and run the tests.
+      #   mvn    = the Maven that is already installed on the machine
+      #            (simpler than ./mvnw, which can fail with "Permission denied"
+      #            when the repo was created on Windows)
+      #   -B     = "batch mode": plain output that reads well in logs
+      #   -ntp   = no download-progress noise
+      #   verify = compile + run tests + package
+      - name: Build and run tests
+        run: mvn -B -ntp verify
