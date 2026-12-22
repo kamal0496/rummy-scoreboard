@@ -224,4 +224,64 @@ public class RoundService {
                 scoreRepository.findLatestRound(gameId),
                 standings, rounds);
     }
+
+    // ---------- undo the latest round ----------
+
+    public ScoreboardResponse undoRound(Integer gameId, Integer round) {
+        Game game = gameService.getGameForUpdate(gameId);   // lock first
+        if (game.getStatus() == GameStatus.CANCELLED) {
+            throw new BusinessRuleException("Cannot undo a round in a cancelled game");
+        }
+
+        int latestRound = scoreRepository.findLatestRound(gameId);
+        if (latestRound == 0) {
+            throw new BusinessRuleException("There are no rounds to undo");
+        }
+        if (round != latestRound) {
+            throw new BusinessRuleException("Round " + round + " is not the latest round (latest is "
+                    + latestRound + "). Refresh and try again.");
+        }
+
+        List<Score> latestRows = scoreRepository.findByGameIdAndRound(gameId, latestRound);
+
+        // A rejoin collapses a player's history into one row. If that row is in this round,
+        // deleting it would lose the player's score, so this round can't be undone.
+        for (Score row : latestRows) {
+            GamePlayer player = row.getPlayer();
+            boolean hasEarlierRounds = scoreRepository
+                    .countByGameIdAndPlayerIdAndRoundLessThan(gameId, player.getId(), latestRound) > 0;
+            if (player.getRejoinCount() > 0 && !hasEarlierRounds) {
+                throw new BusinessRuleException(
+                        player.getName() + " rejoined after this round, so it can't be undone");
+            }
+        }
+
+        scoreRepository.deleteAll(latestRows);
+        restoreEliminations(game);
+        reopenAfterUndo(game);
+        return buildScoreboard(game);
+    }
+
+    /** Recomputes every player's isOut from the totals that remain after a round was deleted. */
+    private void restoreEliminations(Game game) {
+        if (game.getMaxPoints() == null) {
+            return; // Points Rummy: nobody is ever eliminated
+        }
+        Map<Integer, Long> totals = scoreRepository.findTotalsByGameId(game.getId()).stream()
+                .collect(Collectors.toMap(PlayerTotalView::getPlayerId, PlayerTotalView::getTotalScore));
+
+        for (GamePlayer player : playerRepository.findByGameIdOrderByIdAsc(game.getId())) {
+            player.setIsOut(totals.getOrDefault(player.getId(), 0L) >= game.getMaxPoints());
+        }
+    }
+
+    /** Reopens a completed game and sets the status to match the rounds that are left. */
+    private void reopenAfterUndo(Game game) {
+        if (game.getStatus() == GameStatus.COMPLETED) {
+            game.setWinner(null);
+            game.setCompletedAt(null); // chk_completed_at: completed_at is only allowed for COMPLETED
+        }
+        boolean hasRounds = scoreRepository.findLatestRound(game.getId()) > 0;
+        game.setStatus(hasRounds ? GameStatus.IN_PROGRESS : GameStatus.STARTED);
+    }
 }

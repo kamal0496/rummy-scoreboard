@@ -45,4 +45,6 @@ public interface ScoreRepository extends JpaRepository<Score, Integer> {
     @Modifying(clearAutomatically = true)
     @Query("delete from Score s where s.game.id = :gameId and s.round = :round")
     int deleteByGameIdAndRound(@Param("gameId") Integer gameId, @Param("round") Integer round);
+
+    long countByGameIdAndPlayerIdAndRoundLessThan(Integer gameId, Integer playerId, Integer round);
 }

@@ -32,4 +32,10 @@ public class RoundController {
                                            @PathVariable Integer playerId) {
         return roundService.rejoinPlayer(gameId, playerId);
     }
+
+    @DeleteMapping("/rounds/{round}")
+    public ScoreboardResponse undoRound(@PathVariable Integer gameId,
+                                        @PathVariable Integer round) {
+        return roundService.undoRound(gameId, round);
+    }
 }
